@@ -1,0 +1,712 @@
+From 81b10b6da714bc784c8f56bf754fc53aa08c4885 Mon Sep 17 00:00:00 2001
+From: Morrowmake <noreply@morrowmake.org>
+Date: Fri, 4 Dec 2026 06:15:53 +0000
+Subject: [PATCH] Backport upstream review correctness and safety fixes
+
+Backports 6 correctness and safety fixes from upstream TensorFold review:
+- core/lanes: return null immediately on stale block-price exact/nearest
+  buckets; average raw stream positions in ctx_bucket.ofWhos; clamp
+  hold_price lookups past shared_costs; tighten row_cost tie-break;
+  unconditionally tag lone_costs seedCopies ms_bucket; add unit tests.
+- cuda route_rows: CTA-wide cp.async wait and barrier before smem_raw
+  reuse, acquire/release __threadfence() around ARRIVE counter and reset
+  in tf_route_fused_decode_v2 and tf_route_fused_decode.
+- fabric/tp: capture timer_ns() unconditionally on tp_wait_done entry
+  with poll-count fallback when timer reads 0; replace st_release_gpu
+  counter reset with atomicExch + __threadfence() in mailbox_n.cuh.
+- cuda_dense: default TF_DENSE_FAST_ATTN to false (opt-in) to keep
+  default decode bit-exact; key part/po/pm/pl scratch and feature-tap
+  layer indices in step-graph key; assert nz <= partialSlots(); judge
+  replaced exec before recapture in step_graph.zig.
+- cuda qmmf: set .pdl = false on reduce_cols, narrow8, and narrow48;
+  tighten narrow8/narrow48/prompt_k64 guards and grid bound; enforce
+  runtime InvalidLdy and MissingReduceCols in matmulCols; make narrow48
+  reduction barrier-safe with single post-barrier exit.
+- core/fitq: refuse unparseable reals cleanly in fitq_json.zig; add
+  explicit payload bounds guard in layout() and u64 overflow guard in
+  extents() in fitq_payload.zig.
+---
+ zig/kernels/cuda/qmmf_bf16_tails.cuh  |  37 ++++----
+ zig/kernels/cuda/route_fused_v2.cuh   |   9 +-
+ zig/kernels/cuda/route_rows.cu        |   9 +-
+ zig/src/core/fitq_json.zig            |   5 +-
+ zig/src/core/fitq_payload.zig         |   4 +
+ zig/src/core/lanes/ctx_bucket.zig     |  16 +++-
+ zig/src/core/lanes/ctx_depth_test.zig | 128 ++++++++++++++++++++++++++
+ zig/src/core/lanes/depth.zig          |   1 +
+ zig/src/core/lanes/hold_price.zig     |  12 ++-
+ zig/src/core/lanes/lone_costs.zig     |   3 +-
+ zig/src/core/lanes/row_cost.zig       |   3 +-
+ zig/src/core/lanes/shared_price.zig   |  13 +--
+ zig/src/core/lanes/windows.zig        |   3 +-
+ zig/src/cuda/qmmf.zig                 |  38 ++++----
+ zig/src/cuda/step_graph.zig           |   1 +
+ zig/src/cuda_dense/pass.zig           |  30 +++++-
+ zig/src/fabric/tp/mailbox_n.cuh       |   3 +-
+ zig/src/fabric/tp/tp_wait.cuh         |   6 +-
+ 18 files changed, 263 insertions(+), 58 deletions(-)
+
+diff --git a/zig/kernels/cuda/qmmf_bf16_tails.cuh b/zig/kernels/cuda/qmmf_bf16_tails.cuh
+index 39bb5bf84..4ffc4cf3d 100644
+--- a/zig/kernels/cuda/qmmf_bf16_tails.cuh
++++ b/zig/kernels/cuda/qmmf_bf16_tails.cuh
+@@ -253,14 +253,15 @@ __device__ __forceinline__ void qmmf_bf16_narrow48_wk_body(
+             for (int j = 0; j < T::NT; ++j)
+                 *reinterpret_cast<float4*>(dst + j * 4) = make_float4(acc[j][0], acc[j][1], acc[j][2], acc[j][3]);
+             __syncthreads();
+-            if (wk != 0) return;
++            if (wk == 0) {
+ #pragma unroll
+-            for (int p = 1; p < WK; ++p) {
+-                const float* src = red + (p * SUB_THREADS + sub_tid) * 8;
++                for (int p = 1; p < WK; ++p) {
++                    const float* src = red + (p * SUB_THREADS + sub_tid) * 8;
+ #pragma unroll
+-                for (int j = 0; j < T::NT; ++j) {
+-                    const float4 v = *reinterpret_cast<const float4*>(src + j * 4);
+-                    acc[j][0] += v.x; acc[j][1] += v.y; acc[j][2] += v.z; acc[j][3] += v.w;
++                    for (int j = 0; j < T::NT; ++j) {
++                        const float4 v = *reinterpret_cast<const float4*>(src + j * 4);
++                        acc[j][0] += v.x; acc[j][1] += v.y; acc[j][2] += v.z; acc[j][3] += v.w;
++                    }
+                 }
+             }
+         } else {
+@@ -275,20 +276,24 @@ __device__ __forceinline__ void qmmf_bf16_narrow48_wk_body(
+                 }
+             }
+             __syncthreads();
+-            if (wk != 0) return;
+-            const float* s2 = red + (0 * SUB_THREADS + sub_tid) * 8;
+-            const float* s3 = red + (1 * SUB_THREADS + sub_tid) * 8;
++            if (wk == 0) {
++                const float* s2 = red + (0 * SUB_THREADS + sub_tid) * 8;
++                const float* s3 = red + (1 * SUB_THREADS + sub_tid) * 8;
+ #pragma unroll
+-            for (int j = 0; j < T::NT; ++j) {
+-                const float4 v2 = *reinterpret_cast<const float4*>(s2 + j * 4);
+-                const float4 v3 = *reinterpret_cast<const float4*>(s3 + j * 4);
+-                acc[j][0] = ((tot[j][0] + acc[j][0]) + v2.x) + v3.x;
+-                acc[j][1] = ((tot[j][1] + acc[j][1]) + v2.y) + v3.y;
+-                acc[j][2] = ((tot[j][2] + acc[j][2]) + v2.z) + v3.z;
+-                acc[j][3] = ((tot[j][3] + acc[j][3]) + v2.w) + v3.w;
++                for (int j = 0; j < T::NT; ++j) {
++                    const float4 v2 = *reinterpret_cast<const float4*>(s2 + j * 4);
++                    const float4 v3 = *reinterpret_cast<const float4*>(s3 + j * 4);
++                    acc[j][0] = ((tot[j][0] + acc[j][0]) + v2.x) + v3.x;
++                    acc[j][1] = ((tot[j][1] + acc[j][1]) + v2.y) + v3.y;
++                    acc[j][2] = ((tot[j][2] + acc[j][2]) + v2.z) + v3.z;
++                    acc[j][3] = ((tot[j][3] + acc[j][3]) + v2.w) + v3.w;
++                }
+             }
+         }
+     }
++    if constexpr (WK > 1) {
++        if (wk != 0) return;  // Safe post-barrier exit: no __syncthreads() follows in epilogue.
++    }
+     if (plant_fault && blockIdx.x == 0 && tid == 0) acc[0][0] += 1.0f;
+ 
+ #pragma unroll
+diff --git a/zig/kernels/cuda/route_fused_v2.cuh b/zig/kernels/cuda/route_fused_v2.cuh
+index d1f0001f1..58fda75a3 100644
+--- a/zig/kernels/cuda/route_fused_v2.cuh
++++ b/zig/kernels/cuda/route_fused_v2.cuh
+@@ -239,14 +239,21 @@ extern "C" __global__ void __launch_bounds__(256) tf_route_fused_decode_v2(
+         }
+     }
+     __shared__ unsigned last;
++    qmm_frag::wait<0>();
+     __syncthreads();
+     if (threadIdx.x == 0) {
+         __threadfence();
+         last = (atomicAdd(ARRIVE + blockIdx.x * 32, 1u) == gridDim.y - 1u) ? 1u : 0u;
++        if (last) {
++            __threadfence();
++            ARRIVE[blockIdx.x * 32] = 0u;
++            __threadfence();
++        }
+     }
+     __syncthreads();
+     if (!last) return;
+-    if (threadIdx.x == 0) ARRIVE[blockIdx.x * 32] = 0u;
++    __threadfence();  // Acquire-order all prior CTAs' warp-0 OUT writes before any warp reads OUT.
++    __syncthreads();
+     uint64_t* sc = reinterpret_cast<uint64_t*>(smem_raw) + warp * 32;
+     if (warp < xr)
+         tf_route::topk_warp_fused_v2(OUT + static_cast<long long>(m0 + warp) * E, NE, TOPK, PICK, WTS, PICK_EP, ep_first, ep_stride, ep_local, SLOTS, shared, m0 + warp, sc);
+diff --git a/zig/kernels/cuda/route_rows.cu b/zig/kernels/cuda/route_rows.cu
+index df3de7d2a..fc894b698 100644
+--- a/zig/kernels/cuda/route_rows.cu
++++ b/zig/kernels/cuda/route_rows.cu
+@@ -520,14 +520,21 @@ extern "C" __global__ void __launch_bounds__(256) tf_route_fused_decode(
+         }
+     }
+     __shared__ unsigned last;
++    qmm_frag::wait<0>();
+     __syncthreads();
+     if (threadIdx.x == 0) {
+         __threadfence();
+         last = (atomicAdd(ARRIVE + blockIdx.x * 32, 1u) == gridDim.y - 1u) ? 1u : 0u;
++        if (last) {
++            __threadfence();
++            ARRIVE[blockIdx.x * 32] = 0u;
++            __threadfence();
++        }
+     }
+     __syncthreads();
+     if (!last) return;
+-    if (threadIdx.x == 0) ARRIVE[blockIdx.x * 32] = 0u;
++    __threadfence();  // Acquire-order all prior CTAs' warp-0 OUT writes before any warp reads OUT.
++    __syncthreads();
+     uint64_t* sc = reinterpret_cast<uint64_t*>(smem_raw) + warp * 32;
+     if (warp < xr)
+         topk_warp_fused(OUT + static_cast<long long>(m0 + warp) * E, NE, TOPK, PICK, WTS, PICK_EP, ep_first, ep_stride, ep_local, SLOTS, shared, m0 + warp, sc);
+diff --git a/zig/src/core/fitq_json.zig b/zig/src/core/fitq_json.zig
+index eb0be40c0..abaea94bb 100644
+--- a/zig/src/core/fitq_json.zig
++++ b/zig/src/core/fitq_json.zig
+@@ -280,7 +280,10 @@ const Parser = struct {
+             }
+             return .{ .int = tok };
+         }
+-        const x = std.fmt.parseFloat(f64, tok) catch unreachable;
++        const x = std.fmt.parseFloat(f64, tok) catch {
++            p.at = begin;
++            return p.refuse("a real that cannot be parsed");
++        };
+         if (!std.math.isFinite(x)) {
+             p.at = begin;
+             return p.refuse("a real that is not finite");
+diff --git a/zig/src/core/fitq_payload.zig b/zig/src/core/fitq_payload.zig
+index 7224de4a4..50dce6c39 100644
+--- a/zig/src/core/fitq_payload.zig
++++ b/zig/src/core/fitq_payload.zig
+@@ -37,6 +37,8 @@ pub fn layout(records: []const Entry, payload: []const u8, pace: ?*Pace, why: ?*
+     try extents(records, payload.len, why);
+     var end: u64 = 0;
+     for (records) |r| for (r.refs) |p| {
++        if (p.offset < end or p.offset > payload.len or p.nbytes > payload.len - p.offset)
++            return refuse(why, error.BadLayout, "tensors['{s}'].parts['{s}']: offset {d} out of order or past payload", .{ r.name, p.name, p.offset });
+         if (p.offset > end) if (pace) |pc| pc.wait(p.offset);
+         if (std.mem.indexOfNone(u8, payload[@intCast(end)..@intCast(p.offset)], &.{0}) != null)
+             return refuse(why, error.NonZeroGap, "tensors['{s}'].parts['{s}']: non-zero gap bytes before the part", .{ r.name, p.name });
+@@ -49,6 +51,8 @@ pub fn extents(records: []const Entry, payload_len: u64, why: ?*Why) Refusal!voi
+     var end: u64 = 0;
+     var first = true;
+     for (records) |r| for (r.refs) |p| {
++        if (!first and end > std.math.maxInt(u64) - 63)
++            return refuse(why, error.BadLayout, "tensors['{s}'].parts['{s}']: aligned offset overflow", .{ r.name, p.name });
+         const want = if (first) 0 else std.mem.alignForward(u64, end, 64);
+         first = false;
+         if (p.offset != want)
+diff --git a/zig/src/core/lanes/ctx_bucket.zig b/zig/src/core/lanes/ctx_bucket.zig
+index 26175d14c..a52582039 100644
+--- a/zig/src/core/lanes/ctx_bucket.zig
++++ b/zig/src/core/lanes/ctx_bucket.zig
+@@ -41,11 +41,21 @@ pub fn ofPlans(plans: anytype) u8 {
+     return of(@intCast(sum / plans.len));
+ }
+ 
++pub fn bucketFloor(bucket: u8) u64 {
++    return switch (bucket) {
++        0 => 0,
++        1 => 2048,
++        2 => 8192,
++        3 => 32768,
++        else => 131072,
++    };
++}
++
+ pub fn ofWhos(whos: anytype) u8 {
+     if (whos.len == 0) return 0;
+-    var sum: u64 = 0;
+-    for (whos) |w| sum += w.ctx_bucket;
+-    return @intCast(sum / whos.len);
++    var sum: u128 = 0;
++    for (whos) |w| sum += w.ctx_pos orelse bucketFloor(w.ctx_bucket);
++    return of(@intCast(sum / whos.len));
+ }
+ 
+ pub fn distance(a: u8, b: u8) u8 {
+diff --git a/zig/src/core/lanes/ctx_depth_test.zig b/zig/src/core/lanes/ctx_depth_test.zig
+index e749412e1..a55e1a2e3 100644
+--- a/zig/src/core/lanes/ctx_depth_test.zig
++++ b/zig/src/core/lanes/ctx_depth_test.zig
+@@ -10,6 +10,7 @@ const Stream = @import("stream.zig").Stream;
+ const Engine = @import("engine.zig").Engine;
+ const Config = @import("config.zig").Config;
+ const win = @import("windows.zig");
++const lone_costs = @import("lone_costs.zig");
+ const fake = @import("fake.zig");
+ const be = @import("backend.zig");
+ 
+@@ -340,3 +341,130 @@ test "ctx row_cost and block price: learned slopes and fixed blocks stay isolate
+     try t.expectApproxEqAbs(@as(f64, 55.0), p2.fixed, 1e-9);
+     try t.expectApproxEqAbs(@as(f64, 55.0), p3.fixed, 1e-9);
+ }
++
++test "ctx blockPrice: stale exact or nearest bucket returns null even with fresh neighbor" {
++    var bp: prices.Prices = .{};
++    defer bp.deinit(a);
++    // Neighbor bucket 0 has fresh plain and draft points.
++    try bp.observeHeadFor(a, 4, 0, 4, 2.0, 0, false, true, false, true);
++    try bp.observeHeadFor(a, 4, 0, 12, 14.0, 3.0, false, false, false, true);
++    // Exact bucket 2 has plain and a draft that becomes stale after `stale` plain rounds.
++    try bp.observeHeadFor(a, 4, 2, 4, 8.0, 0, false, true, false, true);
++    try bp.observeHeadFor(a, 4, 2, 12, 55.0, 5.0, false, false, false, true);
++    for (0..prices.stale) |_| try bp.observeHeadFor(a, 4, 2, 4, 8.0, 0, false, true, false, true);
++    // Stale exact bucket must return null rather than falling through to fresh bucket 0.
++    try t.expect(bp.blockPriceFor(4, 2, false, 0, 0, 0) == null);
++    // Bucket 3 falls back to nearest calibrated bucket 2 (stale) and must also return null, not skip to bucket 0.
++    try t.expect(bp.blockPriceFor(4, 3, false, 0, 0, 0) == null);
++    // Fresh bucket 0 itself remains available.
++    try t.expectApproxEqAbs(@as(f64, 14.0), bp.blockPriceFor(4, 0, false, 0, 0, 0).?.fixed, 1e-9);
++
++    // Exact bucket with stale draft and no plain price yet must also return null rather than falling through.
++    var bp2: prices.Prices = .{};
++    defer bp2.deinit(a);
++    try bp2.observeHeadFor(a, 4, 0, 4, 2.0, 0, false, true, false, true);
++    try bp2.observeHeadFor(a, 4, 0, 12, 14.0, 3.0, false, false, false, true);
++    try bp2.observeHeadFor(a, 4, 2, 12, 55.0, 5.0, false, false, false, true);
++    for (0..prices.stale) |_| try bp2.observeHeadFor(a, 4, 2, 4, std.math.nan(f64), 0, false, true, false, true);
++    try t.expect(bp2.blockPriceFor(4, 2, false, 0, 0, 0) == null);
++}
++
++test "ctx ofWhos: averages raw stream positions before bucketing, matching ofStreams and ofPlans" {
++    var streams: [8]Stream = undefined;
++    var made: usize = 0;
++    defer for (streams[0..made]) |*s| s.deinit(a);
++    var ptrs: [8]*Stream = undefined;
++    var whos: [8]depth.Who = undefined;
++    for (0..8) |i| {
++        const pos: u64 = if (i < 4) 100 else 131072;
++        streams[i] = try Stream.init(a, .{ .id = "mix", .prompt = &.{ 1, 2, 3 }, .max_new = 16 });
++        made += 1;
++        streams[i].cache_len = pos;
++        ptrs[i] = &streams[i];
++        whos[i] = win.who(&streams[i]);
++    }
++    // Mean position is (4*100 + 4*131072)/8 = 65586 -> bucket 3 (not bucket 2 from averaging indices 0 and 4).
++    try t.expectEqual(@as(u8, 3), ctx.ofStreams(&ptrs));
++    try t.expectEqual(@as(u8, 3), ctx.ofWhos(&whos));
++
++    // When ctx_pos is omitted, bucketFloor still averages in position space.
++    var dummy: ?depth.State = null;
++    var manual: [8]depth.Who = undefined;
++    for (0..8) |i| {
++        manual[i] = .{ .state = &dummy, .draft_room = 16, .finished = false, .forced = false, .ctx_bucket = if (i < 4) 0 else 4 };
++    }
++    try t.expectEqual(@as(u8, 3), ctx.ofWhos(&manual));
++}
++
++test "hold_price: rows past shared_costs table clamp to widest slot instead of breaking" {
++    var table: Table = .{};
++    defer table.deinit(a);
++    // Table only covers widths 1..=6 (smaller than total rows with holds).
++    for (1..7) |w| try table.put(a, @intCast(w), 10.0 + 0.5 * @as(f64, @floatFromInt(w - 1)));
++    const holds = [_]depth.HoldCost{
++        .{ .streams = 1, .depth = 1, .ms = 1.0 },
++        .{ .streams = 4, .depth = 1, .ms = 4.0 },
++    };
++    var rule: depth.Rule = .{ .gpa = a, .k = .{ .hold_costs = &holds }, .prior = &.{0.9}, .most_drafts = 4, .family_costs = &table, .shared_costs = &table, .mtp_step_ms = 0, .plain_guard = false, .node_probabilities = true, .granted_depth = true, .batch_rows = 16 };
++    defer rule.deinit();
++
++    // 4 streams with 3-row holds push rows to 7..16 (past table max 6): first two pay (2.8), last two lose (0.01).
++    var states: [4]?depth.State = @splat(null);
++    defer for (&states) |*s| if (s.*) |*x| x.deinit(a);
++    const gains = [_]f64{ 2.8, 2.8, 0.01, 0.01 };
++    var whos: [4]depth.Who = undefined;
++    for (0..4) |i| {
++        whos[i] = .{ .state = &states[i], .draft_room = 32, .finished = false, .forced = false, .granted = 3, .gain = gains[i] };
++    }
++    var out = [_]i64{ 3, 3, 3, 3 };
++    try rule.payHoldsForAt(&whos, false, &out, 4, 0);
++    // Clamped pricing keeps the two profitable holds past table width and rejects the two unprofitable ones.
++    try t.expectEqual(@as(i64, 3), out[0]);
++    try t.expectEqual(@as(i64, 3), out[1]);
++    try t.expectEqual(@as(i64, 0), out[2]);
++    try t.expectEqual(@as(i64, 0), out[3]);
++}
++
++test "row_cost: strictly closer stream count resets ctx_gap for subsequent equal-distance ties" {
++    var rc: @import("row_cost.zig").RowCost = .{};
++    defer rc.deinit(a);
++    // Query (4,2): (8,2) sets ctx_gap=0; (4,0) beats on d<gap and resets ctx_gap=2; (4,1) then wins on dc=1<2.
++    for ([_]u64{ 8, 10, 13 }) |rows| {
++        for (0..8) |_| try rc.observeAt(a, 8, 2, rows, 3.0 * @as(f64, @floatFromInt(rows - 8)), false);
++    }
++    for ([_]u64{ 4, 6, 9 }) |rows| {
++        for (0..8) |_| try rc.observeAt(a, 4, 0, rows, 5.0 * @as(f64, @floatFromInt(rows - 4)), false);
++    }
++    for ([_]u64{ 4, 6, 9 }) |rows| {
++        for (0..8) |_| try rc.observeAt(a, 4, 1, rows, 7.0 * @as(f64, @floatFromInt(rows - 4)), false);
++    }
++    try t.expectApproxEqAbs(@as(f64, 7.0), rc.extraMsAt(4, 2, false), 1e-9);
++}
++
++test "lone_costs seedCopies: always tags state.ms_bucket from stream context" {
++    var kept: lone_costs.Kept = .{};
++    defer kept.deinit(a);
++    try kept.copy_ms.put(a, 3, 12.0);
++    try kept.ms.put(a, 0, 5.0);
++
++    var s = try Stream.init(a, .{ .id = "sc", .prompt = &.{ 1, 2, 3 }, .max_new = 16 });
++    defer s.deinit(a);
++    s.cache_len = 16384; // ctx bucket 2
++    s.depth = .{ .p = try a.dupe(f64, &.{0.8}), .ms_bucket = 0 };
++    // Even if state.ms already had a table from bucket 0, seedCopies updates ms_bucket to stream's current bucket.
++    s.depth.?.ms = .{};
++    try s.depth.?.ms.?.put(a, 0, 9.0);
++    try lone_costs.seedCopies(a, kept, &s);
++    try t.expectEqual(@as(u8, 2), s.depth.?.ms_bucket);
++
++    // Also when state.ms starts empty and kept.ms is empty, ms_bucket is still synced to stream context.
++    var kept_no_ms: lone_costs.Kept = .{};
++    defer kept_no_ms.deinit(a);
++    try kept_no_ms.copy_ms.put(a, 3, 11.0);
++    var s2 = try Stream.init(a, .{ .id = "sc2", .prompt = &.{ 1, 2, 3 }, .max_new = 16 });
++    defer s2.deinit(a);
++    s2.cache_len = 32768; // ctx bucket 3
++    s2.depth = .{ .p = try a.dupe(f64, &.{0.8}), .ms_bucket = 0 };
++    try lone_costs.seedCopies(a, kept_no_ms, &s2);
++    try t.expectEqual(@as(u8, 3), s2.depth.?.ms_bucket);
++}
+diff --git a/zig/src/core/lanes/depth.zig b/zig/src/core/lanes/depth.zig
+index 44274f780..9a21afabe 100644
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -54,6 +54,7 @@ pub const Who = struct {
+     stream: ?*anyopaque = null,
+     sampled: bool = false, // keyed draws: host work a row that a greedy round does not have
+     ctx_bucket: u8 = 0,
++    ctx_pos: ?u64 = null,
+ };
+ 
+ /// Whether a copied continuation is ahead of a stream (the round loop proposes; Python `_copy_proposal`).
+diff --git a/zig/src/core/lanes/hold_price.zig b/zig/src/core/lanes/hold_price.zig
+index b9905b4ee..fed26b07b 100644
+--- a/zig/src/core/lanes/hold_price.zig
++++ b/zig/src/core/lanes/hold_price.zig
+@@ -1,5 +1,6 @@
+ //! A drafter's hold pass priced from its timed passes: by the blocks it holds and their depth.
+ const std = @import("std");
++const Table = @import("table.zig").Table;
+ 
+ /// A drafter's hold pass of `streams` blocks, each `depth` drafts deep, in ms (timed at load).
+ pub const HoldCost = struct { streams: u32, depth: u32, ms: f64 };
+@@ -70,6 +71,15 @@ fn rowsOf(w: anytype) f64 {
+     return @floatFromInt(@max(1, w.granted orelse 1));
+ }
+ 
++fn lookupClamped(costs: *const Table, rows: i64) ?f64 {
++    if (costs.slots.len == 0) return null;
++    var idx = @min(rows, @as(i64, @intCast(costs.slots.len - 1)));
++    while (idx >= 0) : (idx -= 1) {
++        if (costs.get(idx)) |v| return v;
++    }
++    return null;
++}
++
+ /// Granted holds kept, most expected drafts a row first, while they raise the next round's expected tokens a ms.
+ pub fn payHolds(r: anytype, whos: anytype, sampled: bool, out: []i64, total_streams: usize, bucket: u8) !void {
+     if (whos.len > r.batch_rows) return error.BadHoldStreamCount;
+@@ -112,7 +122,7 @@ pub fn payHolds(r: anytype, whos: anytype, sampled: bool, out: []i64, total_stre
+         rows += rowsOf(whos[i]);
+         tokens += try gainOf(r, whos[i]);
+         deepest = @max(deepest, out[i]);
+-        const verify = r.shared_costs.get(@intFromFloat(@ceil(rows))) orelse break;
++        const verify = lookupClamped(r.shared_costs, @intFromFloat(@ceil(rows))) orelse break;
+         const extra = (if (paired) |p| p.row else r.row_cost.extraMsAt(streams, bucket, sampled)) * (rows - @as(f64, @floatFromInt(streams)));
+         const now = tokens / (verify + (if (extra < 0) @max(extra, plain - verify) else extra) + fixed + holdMs(r.k.hold_costs, k + probes, deepest));
+         if (now > best) {
+diff --git a/zig/src/core/lanes/lone_costs.zig b/zig/src/core/lanes/lone_costs.zig
+index 945d66c77..3a8d14ddd 100644
+--- a/zig/src/core/lanes/lone_costs.zig
++++ b/zig/src/core/lanes/lone_costs.zig
+@@ -155,10 +155,9 @@ pub fn keepCopies(gpa: std.mem.Allocator, kept: *?Kept, s: anytype, own_plain: b
+ pub fn seedCopies(gpa: std.mem.Allocator, kept: ?Kept, s: anytype) !void {
+     const k = kept orelse return;
+     const state = if (s.depth) |*d| d else return;
+-    const had_ms = state.ms != null and !state.ms.?.empty();
+     try fill(gpa, &state.copy_ms, k.copy_ms);
+     try fill(gpa, &state.ms, k.ms);
+-    if (!had_ms and state.ms != null and !state.ms.?.empty()) state.ms_bucket = ctx.ofStream(s);
++    state.ms_bucket = ctx.ofStream(s);
+     // the landing rate a copy's rows are priced by, a source's only while the stream has seen none of its own copies
+     for (&s.copied_landed, &s.copied_broke, k.copied_landed, k.copied_broke) |*landed, *broke, was, broken| {
+         if (landed.* >= 0 or was < 0) continue;
+diff --git a/zig/src/core/lanes/row_cost.zig b/zig/src/core/lanes/row_cost.zig
+index ed361e762..ec911c67e 100644
+--- a/zig/src/core/lanes/row_cost.zig
++++ b/zig/src/core/lanes/row_cost.zig
+@@ -113,7 +113,8 @@ const Fit = struct {
+         for (f.widths.items) |*w| {
+             const d = if (w.streams > streams) w.streams - streams else streams - w.streams;
+             const dc = ctx.distance(w.ctx_bucket, bucket);
+-            if (d > gap or (d == gap and dc >= ctx_gap)) continue;
++            const better = d < gap or (d == gap and dc < ctx_gap);
++            if (!better) continue;
+             const s = w.slope(f.clock) orelse continue;
+             best = s;
+             gap = d;
+diff --git a/zig/src/core/lanes/shared_price.zig b/zig/src/core/lanes/shared_price.zig
+index 30c818f82..4fad042d8 100644
+--- a/zig/src/core/lanes/shared_price.zig
++++ b/zig/src/core/lanes/shared_price.zig
+@@ -48,23 +48,24 @@ pub const Prices = struct {
+     fn nearestCalibrated(p: *const Prices, streams: usize, ctx_bucket: u8, sampled: bool, block: bool) ?*const Bucket {
+         if (p.find(streams, ctx_bucket, sampled)) |i| {
+             const exact = &p.buckets.items[i];
+-            if (exact.plain != null) {
+-                if (block) if (exact.draft) |v| if (exact.rounds -| v.at >= stale) return null;
+-                return exact;
+-            }
++            if (block) if (exact.draft) |v| if (exact.rounds -| v.at >= stale) return null;
++            if (exact.plain != null) return exact;
+         }
+         var best: ?*const Bucket = null;
+         var best_dist: u8 = std.math.maxInt(u8);
+         for (p.buckets.items) |*b| {
+             if (b.streams != streams or b.sampled != sampled or b.plain == null) continue;
+-            if (block) if (b.draft) |v| if (b.rounds -| v.at >= stale) continue;
+             const d = ctx.distance(b.ctx_bucket, ctx_bucket);
+             if (d < best_dist or (d == best_dist and best != null and b.ctx_bucket < best.?.ctx_bucket)) {
+                 best_dist = d;
+                 best = b;
+             }
+         }
+-        return best;
++        if (best) |b| {
++            if (block) if (b.draft) |v| if (b.rounds -| v.at >= stale) return null;
++            return b;
++        }
++        return null;
+     }
+ 
+     /// Missing/stale plain prices earn a trial on round 64 (or fast on a new context bucket after warm-up).
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index de4475a2b..28b200a40 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -244,7 +244,8 @@ pub fn probe(e: *Engine) depth.Probe {
+ }
+ 
+ pub fn who(s: *Stream) depth.Who {
+-    return .{ .state = &s.depth, .draft_room = s.draftRoom(), .finished = s.finished, .forced = s.force.items.len > 0, .granted = s.granted, .grant_short = s.grant_short, .gain = s.grant_gain, .stream = s, .sampled = s.sampling != null, .ctx_bucket = ctx.ofStream(s) };
++    const pos = ctx.streamPos(s);
++    return .{ .state = &s.depth, .draft_room = s.draftRoom(), .finished = s.finished, .forced = s.force.items.len > 0, .granted = s.granted, .grant_short = s.grant_short, .gain = s.grant_gain, .stream = s, .sampled = s.sampling != null, .ctx_bucket = ctx.of(pos), .ctx_pos = pos };
+ }
+ 
+ /// cfg.plain_streams: a shared round this wide drafts none, its copies included (each window its pending row).
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index cb8f03c4a..05bb2c659 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -335,11 +335,12 @@ pub const Lane = struct {
+         }
+     }
+ 
+-    /// matmulOut(.bf16) for a reducing plan, writing strided columns (`ldy` apart); false if no reduce_cols.
++    /// matmulOut(.bf16) into strided columns; false if non-reducing/prompt, errors if reduce_cols is null.
+     pub fn matmulCols(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, ldy: usize, part: u64) !bool {
+         const p = planFor(m, w, l.clusters);
+-        const f = l.reduce_cols orelse return false;
+         if (!p.reduce or l.usesPrompt(m, w)) return false;
++        const f = l.reduce_cols orelse return error.MissingReduceCols;
++        if (ldy < w.n) return error.InvalidLdy;
+         if (part == 0) return error.MissingLanePart;
+         try l.tile(s, x, ldx, m, w, y, .bf16, part, p);
+         var r: launch_.Args = .{};
+@@ -353,7 +354,7 @@ pub const Lane = struct {
+         try launch_.launch(f, .{
+             .grid = .{ .x = @intCast((m * w.n + 255) / 256), .y = 1, .z = 1 },
+             .block = .{ .x = 256, .y = 1, .z = 1 },
+-            .pdl = l.pdl,
++            .pdl = false,
+         }, s, &r);
+         return true;
+     }
+@@ -383,7 +384,7 @@ pub const Lane = struct {
+         const prompt = l.usesPrompt(m, w);
+         const ldx_eff: usize = if (m == 1) w.k else ldx;
+         if (w.mode == .bf16 and !p.cluster and w.k % group == 0 and (w.k / group) % p.sk == 0 and x % 16 == 0 and ldx_eff % 8 == 0) {
+-            if (w.n <= 8 and out == .f32 and !p.fused and p.bm == 64) if (l.bf16_narrow8) |fn8| {
++            if (w.n > 0 and w.n <= 8 and w.npad >= 64 and out == .f32 and !p.fused and p.bm == 64 and ((!p.reduce and p.sk == 1) or (p.reduce and part != 0))) if (l.bf16_narrow8) |fn8| {
+                 var a: launch_.Args = .{};
+                 a.add(x);
+                 a.add(w.codes);
+@@ -391,9 +392,9 @@ pub const Lane = struct {
+                 a.add(y);
+                 a.add(if (p.reduce) part else @as(u64, 0));
+                 inline for (.{ m, w.n, w.k, p.sk, ldx_eff, @as(usize, 0) }) |v| a.add(@as(i32, @intCast(v)));
+-                return launch_.launch(fn8, .{ .grid = .{ .x = @intCast((m + 63) / 64), .y = 1, .z = p.sk }, .block = .{ .x = 128, .y = 1, .z = 1 }, .shared = narrow8_bm64_shared, .pdl = l.pdl }, s, &a);
++                return launch_.launch(fn8, .{ .grid = .{ .x = @intCast((m + 63) / 64), .y = 1, .z = p.sk }, .block = .{ .x = 128, .y = 1, .z = 1 }, .shared = narrow8_bm64_shared, .pdl = false }, s, &a);
+             };
+-            if (w.n > 8 and w.n <= 48 and out == .bf16 and p.fused and (p.sk == 4 or p.sk == 2)) {
++            if (w.n > 8 and w.n <= 48 and w.npad >= 64 and out == .bf16 and p.fused and (p.sk == 4 or p.sk == 2)) {
+                 const use_wk4 = p.sk == 4;
+                 if (if (use_wk4) l.bf16_narrow48_wk4 else l.bf16_narrow48_wk2) |fn48| {
+                     var a: launch_.Args = .{};
+@@ -402,21 +403,24 @@ pub const Lane = struct {
+                     a.add(w.scale);
+                     a.add(y);
+                     inline for (.{ m, w.n, w.k, p.sk, ldx_eff, @as(usize, 0) }) |v| a.add(@as(i32, @intCast(v)));
+-                    return launch_.launch(fn48, .{ .grid = .{ .x = @intCast((m + 15) / 16), .y = 1, .z = 1 }, .block = .{ .x = if (use_wk4) 384 else 192, .y = 1, .z = 1 }, .shared = if (use_wk4) narrow48_wk4_shared else narrow48_wk2_shared, .pdl = l.pdl }, s, &a);
++                    return launch_.launch(fn48, .{ .grid = .{ .x = @intCast((m + 15) / 16), .y = 1, .z = 1 }, .block = .{ .x = if (use_wk4) 384 else 192, .y = 1, .z = 1 }, .shared = if (use_wk4) narrow48_wk4_shared else narrow48_wk2_shared, .pdl = false }, s, &a);
+                 }
+             }
+-            if (m >= 64 and w.n >= 128 and w.npad % 128 == 0 and out == .bf16 and p.fused and !prompt) if (l.bf16_prompt_k64) |fpk| {
++            if (m >= 64 and w.n >= 128 and w.k > 0 and w.npad % 128 == 0 and out == .bf16 and p.fused and !prompt) if (l.bf16_prompt_k64) |fpk| {
+                 const rt = (m + 63) / 64;
+                 const ct = (w.n + 127) / 128;
+-                const bnd = @max(1, @min(rt, (12 << 20) / (64 * w.k * 2)));
+-                var a: launch_.Args = .{};
+-                a.add(x);
+-                a.add(w.codes);
+-                a.add(w.scale);
+-                a.add(y);
+-                a.add(@as(u64, 0));
+-                inline for (.{ m, w.n, w.k, p.sk, ldx_eff, bnd, @as(usize, 0) }) |v| a.add(@as(i32, @intCast(v)));
+-                return launch_.launch(fpk, .{ .grid = .{ .x = @intCast(rt * ct), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 }, .shared = prompt_k64_smtot_shared, .pdl = false }, s, &a);
++                if (rt * ct <= 65535) {
++                    const row_tile_bytes = 64 * w.k * 2;
++                    const bnd = @max(1, @min(rt, (12 << 20) / row_tile_bytes));
++                    var a: launch_.Args = .{};
++                    a.add(x);
++                    a.add(w.codes);
++                    a.add(w.scale);
++                    a.add(y);
++                    a.add(@as(u64, 0));
++                    inline for (.{ m, w.n, w.k, p.sk, ldx_eff, bnd, @as(usize, 0) }) |v| a.add(@as(i32, @intCast(v)));
++                    return launch_.launch(fpk, .{ .grid = .{ .x = @intCast(rt * ct), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 }, .shared = prompt_k64_smtot_shared, .pdl = false }, s, &a);
++                }
+             };
+         }
+         const set = (if (out == .f32) l.f32_fns else l.fns)[modeIndex(w.mode)];
+diff --git a/zig/src/cuda/step_graph.zig b/zig/src/cuda/step_graph.zig
+index c4058dc08..7ae804441 100644
+--- a/zig/src/cuda/step_graph.zig
++++ b/zig/src/cuda/step_graph.zig
+@@ -137,6 +137,7 @@ pub fn Cache(comptime Kind: type, comptime family: []const u8) type {
+                 c.kind_replays[kind] += 1;
+                 return true;
+             }
++            if (en.exec != null) c.judge(en);
+             // captured before the host side moves on: a failed capture leaves the step to run plain
+             const nodes = capture(stream, en, step) catch |err| {
+                 c.broken = true;
+diff --git a/zig/src/cuda_dense/pass.zig b/zig/src/cuda_dense/pass.zig
+index 39f306359..3ac46e05f 100644
+--- a/zig/src/cuda_dense/pass.zig
++++ b/zig/src/cuda_dense/pass.zig
+@@ -28,9 +28,9 @@ pub fn graphOn() bool {
+     return env.read(bool, "TF_DENSE_DECODE_GRAPH", true) catch true;
+ }
+ 
+-/// Vectorized 16-stream paged decode attention on by default; TF_DENSE_FAST_ATTN=0 uses legacy 8-seg chunk/merge.
++/// Opt-in vectorized 16-stream MMA paged decode attention (TF_DENSE_FAST_ATTN=1); default 0 keeps bit-exact tokens.
+ pub fn fastAttnOn() bool {
+-    return env.read(bool, "TF_DENSE_FAST_ATTN", true) catch true;
++    return env.read(bool, "TF_DENSE_FAST_ATTN", false) catch false;
+ }
+ 
+ fn useFastAttn(m: *const Model, prompt: bool) bool {
+@@ -134,6 +134,7 @@ pub fn Pass(comptime R: type) type {
+             const qw = p.g.qWidth();
+             if (useFastAttn(m, p.prompt)) {
+                 const nz = decodeZ(m, p.chains, p.rows);
++                std.debug.assert(nz <= m.partialSlots());
+                 var row0: usize = 0;
+                 var at: usize = 0;
+                 while (at < p.chains.len) : (at += kern.dense_max_segs) {
+@@ -219,6 +220,11 @@ pub fn keyDecode(c: *GraphCache, gpa: std.mem.Allocator, m: *const Model, chains
+     try c.word(m.table);
+     try c.word(m.s.ids);
+     try c.word(m.s.logits);
++    try c.word(m.s.part);
++    try c.word(@intCast(m.part_bytes));
++    try c.word(m.s.po);
++    try c.word(m.s.pm);
++    try c.word(m.s.pl);
+     try c.word(@intCast(m.chunks()));
+     try c.word(@intCast(z));
+     try c.word(@intCast(chains.len));
+@@ -228,6 +234,13 @@ pub fn keyDecode(c: *GraphCache, gpa: std.mem.Allocator, m: *const Model, chains
+     }
+ }
+ 
++/// Append feature-tap buffer pointer and exact tapped layer indices to the step-graph key.
++pub fn keyFeatureTaps(c: *GraphCache, taps: ?FeatureTaps) !void {
++    try c.word(if (taps) |ft| ft.buf else 0);
++    try c.word(if (taps) |ft| @as(u64, ft.layers.len) else 0);
++    if (taps) |ft| for (ft.layers) |layer_idx| try c.word(layer_idx);
++}
++
+ fn runBody(comptime R: type, e: Engine(R), chains: []const Chain, rows: usize, prompt: bool, head0: usize, heads: usize) !void {
+     const m = e.m;
+     const p: Pass(R) = .{ .m = m, .k = e.k, .own = e.own, .w = e.w, .s = e.s, .g = m.g, .chains = chains, .rows = rows, .prompt = prompt, .taps = e.taps, .feature_taps = e.feature_taps };
+@@ -253,8 +266,7 @@ pub fn forward(comptime R: type, e: Engine(R), chains: []const Chain, prompt: bo
+     if (!prompt and e.taps == null and rows <= 64 and graphOn()) {
+         if (e.graphs) |gc| {
+             try keyDecode(gc, m.gpa, m, chains, rows, head0, heads, decodeZ(m, chains, rows));
+-            try gc.word(if (e.feature_taps) |ft| ft.buf else 0);
+-            try gc.word(if (e.feature_taps) |ft| @as(u64, ft.layers.len) else 0);
++            try keyFeatureTaps(gc, e.feature_taps);
+             const Step = struct {
+                 e: Engine(R),
+                 chains: []const Chain,
+@@ -319,4 +331,14 @@ test "decode step-graph key distinguishes slot, row counts, heads and z while ig
+     try t.expect(!std.mem.eql(u64, k0, gc.words.items));
+     try keyDecode(&gc, t.allocator, &m, &.{.{ .slot = 0, .p0 = 512, .tokens = &tok_b }}, 1, 0, 1, 32);
+     try t.expect(!std.mem.eql(u64, k0, gc.words.items));
++    // Reallocated part scratch or different tapped layers must produce a distinct key
++    m.s.part = 0x9000;
++    try keyDecode(&gc, t.allocator, &m, &.{.{ .slot = 0, .p0 = 512, .tokens = &tok_b }}, 1, 0, 1, 16);
++    try t.expect(!std.mem.eql(u64, k0, gc.words.items));
++    try keyFeatureTaps(&gc, .{ .layers = &.{ 1, 4 }, .buf = 0x5000 });
++    const kf0 = try t.allocator.dupe(u64, gc.words.items);
++    defer t.allocator.free(kf0);
++    try keyDecode(&gc, t.allocator, &m, &.{.{ .slot = 0, .p0 = 512, .tokens = &tok_b }}, 1, 0, 1, 16);
++    try keyFeatureTaps(&gc, .{ .layers = &.{ 2, 4 }, .buf = 0x5000 });
++    try t.expect(!std.mem.eql(u64, kf0, gc.words.items));
+ }
+diff --git a/zig/src/fabric/tp/mailbox_n.cuh b/zig/src/fabric/tp/mailbox_n.cuh
+index ef0e03eb1..fc7da7c24 100644
+--- a/zig/src/fabric/tp/mailbox_n.cuh
++++ b/zig/src/fabric/tp/mailbox_n.cuh
+@@ -263,7 +263,8 @@ extern "C" __global__ void __launch_bounds__(512) tp_mailbox_n(MailArgsN a) {
+         const bool last = gdim == 1u || atom_add_acq_rel_gpu(a.state + 1, 1u) == gdim - 1u;
+         const bool ok = gdim == 1u ? s_bad == 0u : ld_relaxed_gpu(a.state + 2) == 0u;
+         if (last && gdim > 1u) {
+-            st_release_gpu(a.state + 1, 0u);
++            atomicExch(a.state + 1, 0u);  // single-stream launch order: visible to next grid atomics
++            __threadfence();
+         }
+         if (last && ok) {
+             st_release_gpu(a.state, seq);
+diff --git a/zig/src/fabric/tp/tp_wait.cuh b/zig/src/fabric/tp/tp_wait.cuh
+index b7fc968b5..6bb2457ce 100644
+--- a/zig/src/fabric/tp/tp_wait.cuh
++++ b/zig/src/fabric/tp/tp_wait.cuh
+@@ -30,15 +30,15 @@ __device__ __forceinline__ void tp_snapshot(const uint32_t *state, uint32_t *sna
+ // true: the exchange since the snapshot is complete and its data visible; false: poisoned or timed out.
+ __device__ __noinline__ bool tp_wait_done(const uint32_t *state, const uint32_t *snap, uint64_t timeout_ns) {
+     const uint32_t before = tftp_wait::ld_rlx_gpu(snap);
+-    uint64_t t0 = 0;
++    const uint64_t t0 = tftp_wait::timer_ns();
+     uint32_t polls = 0;
+     while (true) {
+         if (tftp_wait::ld_acq_gpu(state) != before) return true;
+         if ((++polls & 63u) == 0u) {
+             if (tftp_wait::ld_rlx_gpu(state + 2) != 0u) return false;
+             const uint64_t now = tftp_wait::timer_ns();
+-            if (t0 == 0) t0 = now;
+-            if (now > t0 && now - t0 > timeout_ns) {
++            const bool timed_out = (t0 != 0 && now > t0 && now - t0 > timeout_ns) || (t0 == 0 && polls >= (1u << 26));
++            if (timed_out) {
+                 atomicCAS(const_cast<uint32_t *>(state) + 2, 0u, 1u);  // poison: the peer or the exchange is gone
+                 return tftp_wait::ld_acq_gpu(state) != before;
+             }
+-- 
+2.53.0
+
