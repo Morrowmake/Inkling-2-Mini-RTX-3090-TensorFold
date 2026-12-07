@@ -28,7 +28,7 @@ cd Inkling-2-Mini-RTX-3090-TensorFold
 ```
 
 On the first run, `./start.sh` automatically runs `./scripts/prepare.sh` to:
-1. Build `tensorfold-fitq:420bd93-sm86` from pinned upstream TensorFold (`420bd93fbec9b019e5c3b3f3b317e9169892e963`) + `patches/0001`–`0012` using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
+1. Build `tensorfold-fitq:420bd93-sm86` from pinned upstream TensorFold (`420bd93fbec9b019e5c3b3f3b317e9169892e963`) + `patches/0001`–`0014` using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
 2. Download the model and DFlash2 drafter into `$HOME/models/hf/` via resumable `curl` (`HF_TOKEN` is sent if set) and verify `FITQ` magic bytes and pinned SHA-256 checksums.
 3. Validate serving flags, launch the container on `GPU 0` (`1 × 256K` context, `int8` KV, DFlash2), wait for `/health`, and run a live `/v1/chat/completions` smoke test.
 

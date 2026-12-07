@@ -1,0 +1,119 @@
+diff --git a/zig/kernels/cuda/inkling2/loop_math_p5.cuh b/zig/kernels/cuda/inkling2/loop_math_p5.cuh
+index 6e76745..ebcf4e9 100644
+--- a/zig/kernels/cuda/inkling2/loop_math_p5.cuh
++++ b/zig/kernels/cuda/inkling2/loop_math_p5.cuh
+@@ -237,14 +237,18 @@ extern "C" __global__ void __launch_bounds__(288) tf_ink2_loop_gate_down_tc16(co
+     const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, w = tid >> 5, base = tid * 8;
+     const int n0 = static_cast<int>(blockIdx.x) * 2, role = static_cast<int>(blockIdx.z);
+     const int C = a.c, k2 = 2 * C;
+-    const uint16_t* joined = a.joined[role];
++    const int r_tile = gridDim.y > 1 ? (a.rows > 16 && static_cast<int>(gridDim.y) == (a.rows + 7) / 8 ? 8 : 16) : 16;
++    const int r_base = static_cast<int>(blockIdx.y) * r_tile;
++    const int nr = a.rows - r_base < r_tile ? a.rows - r_base : r_tile;
++    if (nr <= 0) return;
++    const uint16_t* joined = a.joined[role] + static_cast<size_t>(r_base) * k2;
+     const uint16_t* down = a.down[role];
+     float wa0[8], wa1[8], wb0[8], wb1[8];
+     unpack8(__ldg(reinterpret_cast<const uint4*>(down + static_cast<size_t>(n0) * k2 + base)), wa0);
+     unpack8(__ldg(reinterpret_cast<const uint4*>(down + static_cast<size_t>(n0) * k2 + C + base)), wa1);
+     unpack8(__ldg(reinterpret_cast<const uint4*>(down + static_cast<size_t>(n0 + 1) * k2 + base)), wb0);
+     unpack8(__ldg(reinterpret_cast<const uint4*>(down + static_cast<size_t>(n0 + 1) * k2 + C + base)), wb1);
+-    for (int r = 0; r < a.rows; ++r) {
++    for (int r = 0; r < nr; ++r) {
+         float x0[8], x1[8];
+         unpack8(__ldg(reinterpret_cast<const uint4*>(joined + static_cast<size_t>(r) * k2 + base)), x0);
+         unpack8(__ldg(reinterpret_cast<const uint4*>(joined + static_cast<size_t>(r) * k2 + C + base)), x1);
+@@ -268,8 +272,8 @@ extern "C" __global__ void __launch_bounds__(288) tf_ink2_loop_gate_down_tc16(co
+     }
+     __syncthreads();
+     if (w < 2) {
+-        uint16_t* zeta = a.zeta[role];
+-        for (int r = 0; r < a.rows; ++r) {
++        uint16_t* zeta = a.zeta[role] + static_cast<size_t>(r_base) * kRank;
++        for (int r = 0; r < nr; ++r) {
+             float v = lane < 9 ? sh[w][r][lane] : 0.0f;
+ #pragma unroll
+             for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
+diff --git a/zig/src/families/inkling2/loop_w3_cuda.zig b/zig/src/families/inkling2/loop_w3_cuda.zig
+index 70033e7..812440a 100644
+--- a/zig/src/families/inkling2/loop_w3_cuda.zig
++++ b/zig/src/families/inkling2/loop_w3_cuda.zig
+@@ -120,7 +120,17 @@ pub fn gateUpRmsRot1u(k: *const Kernels, s: cuda.Stream, arg: GateUpRmsRot1uArgs
+     try cuda.launch.launch(k.gate_up_rms_rot_1u_w3_fn, .{ .grid = .{ .x = 36, .y = 1, .z = roles }, .block = .{ .x = 288 } }, s, &a);
+ }
+ 
+-/// Bit-exact multi-stream verify gateP5: chunks exact FP32 gate_down_tc16 in 16-row strips + TC gate_up (0 ULP vs 1u).
++var gd16_tile_cache: ?u32 = null;
++/// TF_INKLING2_GD16_TILE (0, 8 or 16; default 8): parallel grid.y row tile size for gate_down_tc16 (0 = stock loop).
++fn gd16Tile() u32 {
++    return gd16_tile_cache orelse blk: {
++        const r = @import("sys").environment.read(u32, "TF_INKLING2_GD16_TILE", 8) catch 8;
++        gd16_tile_cache = r;
++        break :blk r;
++    };
++}
++
++/// Bit-exact multi-stream verify gateP5: parallel grid.y exact FP32 gate_down_tc16 + TC gate_up (0 ULP vs 1u).
+ pub fn gateP5Exact(k: *const loop_math.Kernels, s: cuda.Stream, g: loop_math.Gate3Args, joined_base: u64, done_base: u64, rows: usize, roles: u32, prejoined: bool) !void {
+     if (rows <= 16) return loop_math.gateP5(k, s, g, joined_base, done_base, rows, roles, prejoined);
+     const j_stride: u64 = rows * 2 * @as(usize, @intCast(g.c)) * 2;
+@@ -131,17 +141,30 @@ pub fn gateP5Exact(k: *const loop_math.Kernels, s: cuda.Stream, g: loop_math.Gat
+         a1.add(ja);
+         try cuda.launch.launch(k.gate_norm_join_p5_fn, .{ .grid = .{ .x = @intCast(rows), .y = roles }, .block = .{ .x = 288 } }, s, &a1);
+     }
+-    var r0: usize = 0;
+-    while (r0 < rows) : (r0 += 16) {
+-        const nr = @min(rows - r0, 16);
+-        var da: loop_math.GateDownTc16Args = .{ .down = g.down, .part_buf = 0, .done = done_base, .rows = @intCast(nr), .c = g.c };
++    const gd_tile: u32 = gd16Tile();
++    if (gd_tile == 8 or gd_tile == 16) {
++        var da: loop_math.GateDownTc16Args = .{ .down = g.down, .part_buf = 0, .done = done_base, .rows = @intCast(rows), .c = g.c };
+         for (0..roles) |r| {
+-            da.joined[r] = joined_base + r * j_stride + r0 * 2 * @as(usize, @intCast(g.c)) * 2;
+-            da.zeta[r] = g.zeta[r] + r0 * loop_math.rank * 2;
++            da.joined[r] = joined_base + r * j_stride;
++            da.zeta[r] = g.zeta[r];
+         }
+         var a2: cuda.Args = .{};
+         a2.add(da);
+-        try cuda.launch.launch(k.gate_down_tc16_fn, .{ .grid = .{ .x = 32, .y = 1, .z = roles }, .block = .{ .x = 288 } }, s, &a2);
++        const gy: u32 = @intCast((rows + gd_tile - 1) / gd_tile);
++        try cuda.launch.launch(k.gate_down_tc16_fn, .{ .grid = .{ .x = 32, .y = gy, .z = roles }, .block = .{ .x = 288 } }, s, &a2);
++    } else {
++        var r0: usize = 0;
++        while (r0 < rows) : (r0 += 16) {
++            const nr = @min(rows - r0, 16);
++            var da: loop_math.GateDownTc16Args = .{ .down = g.down, .part_buf = 0, .done = done_base, .rows = @intCast(nr), .c = g.c };
++            for (0..roles) |r| {
++                da.joined[r] = joined_base + r * j_stride + r0 * 2 * @as(usize, @intCast(g.c)) * 2;
++                da.zeta[r] = g.zeta[r] + r0 * loop_math.rank * 2;
++            }
++            var a2: cuda.Args = .{};
++            a2.add(da);
++            try cuda.launch.launch(k.gate_down_tc16_fn, .{ .grid = .{ .x = 32, .y = 1, .z = roles }, .block = .{ .x = 288 } }, s, &a2);
++        }
+     }
+     if (rows >= 64) return gateUpTcW3(&k.w3, s, g, rows, roles);
+     var a3: cuda.Args = .{};
+diff --git a/zig/src/platform/environment_fitq.zig b/zig/src/platform/environment_fitq.zig
+index 70e8282..143dbaa 100644
+--- a/zig/src/platform/environment_fitq.zig
++++ b/zig/src/platform/environment_fitq.zig
+@@ -12,6 +12,7 @@ pub const rules = [_]env.Rule{
+     .{ .name = "TF_FLASHNEXT_GDN_KHEAD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses strict bit-exact v4_2w GDN chunk scan instead of shared-K-head khead_v8_k2)" },
+     .{ .name = "TF_FITQ_DEC_Q16W8", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 1 uses 16-row-slice 8-warp q16w8 decode for unsplit plain8/t6 at 17..64 rows, 0 uses stock decode)" },
+     .{ .name = "TF_INKLING2_ROWDOT_WARP_MAX", .scope = .cuda, .kind = .u32, .forms = "whole rows (default 128; largest row count sent to rowdot_warp instead of rowdot_tiles, 0 uses stock rowdot_tiles for every 32+ row call)" },
++    .{ .name = "TF_INKLING2_GD16_TILE", .scope = .cuda, .kind = .u32, .only = &.{ 0, 8, 16 }, .forms = "0, 8 or 16 (default 8; parallel grid.y gate_down_tc16 row tile size, 0 uses stock sequential 16-row loop)" },
+     .{ .name = "TF_INKLING_PROMPT_FAST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses standard exp2f 32-key prompt attention instead of 64-key fast-ex2 prompt attention)" },
+ };
+ 
+@@ -40,6 +41,9 @@ pub const valid = [_]Case{
+     .{ .name = "TF_FITQ_DEC_Q16W8", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_ROWDOT_WARP_MAX", .raw = "0", .n = 0 },
+     .{ .name = "TF_INKLING2_ROWDOT_WARP_MAX", .raw = "128", .n = 128 },
++    .{ .name = "TF_INKLING2_GD16_TILE", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_GD16_TILE", .raw = "8", .n = 8 },
++    .{ .name = "TF_INKLING2_GD16_TILE", .raw = "16", .n = 16 },
+     .{ .name = "TF_INKLING_PROMPT_FAST", .raw = "0", .n = 0 },
+     .{ .name = "TF_INKLING_PROMPT_FAST", .raw = "1", .n = 1 },
+ };
