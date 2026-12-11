@@ -11,7 +11,7 @@
   <img src=".github/sparkdash-inkling2-2p89bpw-rtx3090.webp" alt="Inkling-2-Mini 2.89 bpw sparkDash Benchmark on 1× RTX 3090 (24 GB, 350 W stock)" width="100%" />
 </p>
 
-Dockerized serving recipe for **[`Morrowmake/Inkling-2-Mini-FITQ-2.89bpw-Morrowmake`](https://huggingface.co/Morrowmake/Inkling-2-Mini-FITQ-2.89bpw-Morrowmake)** (`10.096 GB`) with the standalone **[`Morrowmake/Inkling-2-Mini-DFlash2-FITQ-6.00bpw-Morrowmake`](https://huggingface.co/Morrowmake/Inkling-2-Mini-DFlash2-FITQ-6.00bpw-Morrowmake)** drafter (`500.4 MB`) on a `24 GB` NVIDIA RTX 3090 using **TensorFold 1.3.7** (`420bd93fbe` + [`patches/`](patches/)).
+Dockerized serving recipe for **[`Morrowmake/Inkling-2-Mini-FITQ-2.89bpw-Morrowmake`](https://huggingface.co/Morrowmake/Inkling-2-Mini-FITQ-2.89bpw-Morrowmake)** (`v1.0.2`, `10.431 GB` on disk / `9.412 GiB` text GPU weights) with the standalone **[`Morrowmake/Inkling-2-Mini-DFlash2-FITQ-6.00bpw-Morrowmake`](https://huggingface.co/Morrowmake/Inkling-2-Mini-DFlash2-FITQ-6.00bpw-Morrowmake)** drafter (`500.4 MB`) on a `24 GB` NVIDIA RTX 3090 using **TensorFold 1.3.7** (`420bd93fbe` + [`patches/`](patches/)).
 
 > **Have a `64 GB` GPU (`CMP 170HX` / `A100`)?** See [`Morrowmake/Inkling-2-Mini-CMP-170HX-TensorFold`](https://github.com/Morrowmake/Inkling-2-Mini-CMP-170HX-TensorFold) (`4.70 bpw`, `15.90 GB`).
 >
@@ -67,7 +67,7 @@ git pull && ./start.sh restart
 
 ## Presets & VRAM Sizing (`24 GB` GPU)
 
-After weights (`9.40 GiB`), the standalone DFlash2 drafter (`0.48 GiB`), scratch, and the `1 GiB` VRAM reserve, a `24 GB` RTX 3090 has **`~11.1 GiB` free** for active KV streams and the GPU prompt cache. TensorFold pre-allocates `PARALLEL × CONTEXT` upfront and gives remaining VRAM to the GPU prompt cache. With `--kv-cache int8` (default), global KV memory is cut by `45.6%` (`~16.25 MiB / 1K tokens` + `~0.35 GiB` fixed sliding-window state per stream).
+After text weights (`9.412 GiB`, `9.715 GiB` total file with vision), the standalone DFlash2 drafter (`0.48 GiB`), scratch, and the `1 GiB` VRAM reserve, a `24 GB` RTX 3090 has **`~11.1 GiB` free** for active KV streams and the GPU prompt cache. TensorFold pre-allocates `PARALLEL × CONTEXT` upfront and gives remaining VRAM to the GPU prompt cache. With `--kv-cache int8` (default), global KV memory is cut by `45.6%` (`~16.25 MiB / 1K tokens` + `~0.35 GiB` fixed sliding-window state per stream).
 
 | Preset | Command | Active Streams (`PARALLEL × CONTEXT`) | Leftover GPU Prompt Cache |
 |---|---|---|---:|
@@ -104,8 +104,9 @@ After weights (`9.40 GiB`), the standalone DFlash2 drafter (`0.48 GiB`), scratch
 | `8` | `625.3 tok/s` *(83.5)* | `938.6 tok/s` *(130.6)* | `1,732.1 tok/s` *(216.7)* |
 
 ### Checks & Quality Summary
+- **`v1.0.2` upgrade (`fitq v1.0.2`, current `main`):** Re-quantized with `fitq v1.0.2`, cutting forward KL by **`-34.56%`** (`0.036901 → 0.024150`, `68 / 72` held-out docs improved), raising Top-1 agreement from `94.60% → 96.05%`, and lowering `Δ PPL` from `+2.03% → +0.71%` (`9.412 GiB` text GPU weights; prior `v1.0.1` weights preserved at Hugging Face tag `v1.0.1`).
 - **Decode reference (`1u / 4u / 8u / 16u`):** `163.8 / 422.1 / 636.7 / 944.9 tok/s` (drafting OFF) · `257.6 / 664.1 / 871.4 / 1,062.0 tok/s` (DFlash2).
-- **External validation (`240` documents, `1.03M` tokens):** `96.10%` overall top-1 agreement (`97.79%` code, `97.84%` structured data, `96.02%` tool/agent) at `10.096 GB` vs `20.19 GB` original.
+- **Earlier `v1.0.1` external validation (`240` documents, `1.03M` tokens):** `96.10%` overall top-1 agreement (`97.79%` code, `97.84%` structured data, `96.02%` tool/agent) at `10.096 GB` vs `20.19 GB` original.
 - **Parity & shutdown:** `16 / 16` greedy replies bit-identical (`OFF 1u == OFF 16u == DFlash2 1u` and `sm_86 == sm_80`); clean `SIGTERM` exit (`rc=0`).
 
 ---

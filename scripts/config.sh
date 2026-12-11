@@ -26,10 +26,10 @@ HF_REVISION="${HF_REVISION:-main}"
 MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/Inkling-2-Mini-FITQ-2.89bpw}"
 MODEL_LABEL="${MODEL_LABEL:-Inkling-2-Mini (FITQ 2.89 bpw)}"
 MODEL_FILE="${MODEL_FILE:-Inkling-2-Mini-FITQ-2.89bpw-Morrowmake.fitq}"
-MODEL_SHA256="${MODEL_SHA256:-434502e277b75fc243c8262cf5e1adea1bf6bf57b2eea32467043df182e54988}"
+MODEL_SHA256="${MODEL_SHA256:-b84f9e6021136d28562b6903eac6b28a0aefc70e956bd6ab1becace86e8d03ff}"
 MODEL_MOUNT=/models/ink
 MODEL_FETCH="${MODEL_FETCH:-1}"
-QUANT_LABEL="FITQ 2.89 bpw (10.10 GB)"
+QUANT_LABEL="FITQ 2.89 bpw (10.43 GB disk / 9.41 GiB text GPU)"
 CKPT_GIB=11
 
 # Standalone DFlash2 drafter (mounted read-only at /models/draft).

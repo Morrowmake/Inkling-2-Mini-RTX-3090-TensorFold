@@ -19,7 +19,7 @@ else
   DIR="${1:-$MODEL_DIR}"
   REPO="$MODEL_REPO"
   REV="$HF_REVISION"
-  FILES=(config.json generation_config.json chat_template.jinja special_tokens_map.json
+  FILES=(config.json generation_config.json processor_config.json chat_template.jinja special_tokens_map.json
          tokenizer.json tokenizer_config.json fitq_stats.json LICENSE README.md "$MODEL_FILE")
 fi
 
